@@ -9,6 +9,7 @@ import {
   DictatedTextBox,
   DictateSubMode,
   EraserType,
+  EraserTriggerMode,
   GeometricShape,
   GrabbedSelection,
   LiveCanvasOverlay,
@@ -64,6 +65,7 @@ interface VirtualizedPageSlotProps {
   allowNegativeAngles: boolean;
   eraserType: EraserType;
   eraserSize: number;
+  eraserTriggerMode?: EraserTriggerMode;
   isMagicGrabActive: boolean;
   magicGrabMode: MagicGrabMode;
   keepEmptyBox: boolean;
@@ -166,6 +168,13 @@ interface VirtualizedPageSlotProps {
   onUpdateImage: (id: string, updated: Partial<CanvasImage>) => void;
   onDeleteImage: (id: string) => void;
   onGhostItems: (strokeIds: string[], shapeIds: string[], dictateIds?: string[]) => void;
+  onImmediateEraseItems?: (
+    strokeIds: string[],
+    shapeIds: string[],
+    dictateIds?: string[],
+    isSingleShot?: boolean
+  ) => void;
+  onEndImmediateEraseGesture?: () => void;
   onCircleEraseSweep: (
     pageId: string,
     from: { x: number; y: number } | null,
@@ -239,6 +248,7 @@ const VirtualizedPageSlotInner: React.FC<VirtualizedPageSlotProps> = ({
   allowNegativeAngles,
   eraserType,
   eraserSize,
+  eraserTriggerMode = 'confirm',
   isMagicGrabActive,
   magicGrabMode,
   keepEmptyBox,
@@ -314,6 +324,8 @@ const VirtualizedPageSlotInner: React.FC<VirtualizedPageSlotProps> = ({
   onUpdateImage,
   onDeleteImage,
   onGhostItems,
+  onImmediateEraseItems,
+  onEndImmediateEraseGesture,
   onCircleEraseSweep,
   onConfirmDeleteGhosted,
   onCancelGhosted,
@@ -664,6 +676,7 @@ const VirtualizedPageSlotInner: React.FC<VirtualizedPageSlotProps> = ({
             allowNegativeAngles={allowNegativeAngles}
             eraserType={eraserType}
             eraserSize={eraserSize}
+            eraserTriggerMode={eraserTriggerMode}
             isMagicGrabActive={isMagicGrabActive}
             magicGrabMode={magicGrabMode}
             keepEmptyBox={keepEmptyBox}
@@ -736,6 +749,8 @@ const VirtualizedPageSlotInner: React.FC<VirtualizedPageSlotProps> = ({
             onUpdateImage={onUpdateImage}
             onDeleteImage={onDeleteImage}
             onGhostItems={onGhostItems}
+            onImmediateEraseItems={onImmediateEraseItems}
+            onEndImmediateEraseGesture={onEndImmediateEraseGesture}
             onCircleEraseSweep={handleCircleEraseForPage}
             onConfirmDeleteGhosted={onConfirmDeleteGhosted}
             onCancelGhosted={onCancelGhosted}

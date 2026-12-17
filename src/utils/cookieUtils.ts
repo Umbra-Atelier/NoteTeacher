@@ -1,8 +1,11 @@
-import { ExplorerFolderTab } from '../types';
+import { EraserTriggerMode, ExplorerFolderTab } from '../types';
 
 const LEGACY_TAB_COOKIE_NAME = 'noteteacher_tabs_v1';
 const TAB_COOKIE_NAME = 'noteteacher_tabs_v2';
+const ERASER_TRIGGER_COOKIE_NAME = 'noteteacher_eraser_trigger_v1';
+const ERASER_TRIGGER_STORAGE_KEY = 'noteteacher_eraser_trigger';
 const COOKIE_MAX_AGE = 30 * 24 * 60 * 60; // 30 days in seconds
+const PREF_COOKIE_MAX_AGE = 365 * 24 * 60 * 60; // 1 year in seconds
 
 export interface CookieTabItem {
   id: string;
@@ -115,4 +118,52 @@ export function clearTabCookieState(): void {
   document.cookie = `${LEGACY_TAB_COOKIE_NAME}=; path=/; max-age=0${secureAttr}`;
   document.cookie = `${TAB_COOKIE_NAME}=; path=/; max-age=0; SameSite=Lax`;
   document.cookie = `${TAB_COOKIE_NAME}=; path=/; max-age=0${secureAttr}`;
+}
+
+function isValidEraserTriggerMode(val: string | null | undefined): val is EraserTriggerMode {
+  return val === 'confirm' || val === 'lift' || val === 'touch';
+}
+
+/**
+ * Reads the saved eraser trigger timing preference from document.cookie (with localStorage fallback).
+ */
+export function getEraserTriggerCookie(): EraserTriggerMode {
+  if (typeof document !== 'undefined') {
+    try {
+      const raw = readCookieRaw(ERASER_TRIGGER_COOKIE_NAME);
+      if (raw) {
+        const decoded = decodeURIComponent(raw);
+        if (isValidEraserTriggerMode(decoded)) return decoded;
+      }
+    } catch {}
+  }
+  if (typeof window !== 'undefined') {
+    try {
+      const ls = window.localStorage.getItem(ERASER_TRIGGER_STORAGE_KEY);
+      if (isValidEraserTriggerMode(ls)) return ls;
+    } catch {}
+  }
+  return 'confirm';
+}
+
+/**
+ * Saves the eraser trigger timing preference to document.cookie (and mirrors to localStorage).
+ */
+export function setEraserTriggerCookie(mode: EraserTriggerMode): void {
+  if (typeof document !== 'undefined') {
+    try {
+      const secureAttr =
+        window.location?.protocol === 'https:' ? '; Secure; SameSite=None' : '; SameSite=Lax';
+      document.cookie = `${ERASER_TRIGGER_COOKIE_NAME}=${encodeURIComponent(
+        mode
+      )}; path=/; max-age=${PREF_COOKIE_MAX_AGE}${secureAttr}`;
+    } catch (err) {
+      console.warn('Failed to write eraser trigger cookie:', err);
+    }
+  }
+  if (typeof window !== 'undefined') {
+    try {
+      window.localStorage.setItem(ERASER_TRIGGER_STORAGE_KEY, mode);
+    } catch {}
+  }
 }

@@ -76,6 +76,7 @@ import {
   PenType,
   ShapeType,
   EraserType,
+  EraserTriggerMode,
   MagicGrabMode,
   PaperTemplate,
   PresenterMode,
@@ -183,6 +184,8 @@ interface TopBarRibbonProps {
   onSetEraserType: (t: EraserType) => void;
   eraserSize: number;
   onSetEraserSize: (s: number) => void;
+  eraserTriggerMode?: EraserTriggerMode;
+  onSetEraserTriggerMode?: (m: EraserTriggerMode) => void;
   isMagicGrabActive: boolean;
   onSetMagicGrabActive: (active: boolean) => void;
   magicGrabMode?: MagicGrabMode;
@@ -365,6 +368,8 @@ export const TopBarRibbon: React.FC<TopBarRibbonProps> = ({
   onSetEraserType,
   eraserSize,
   onSetEraserSize,
+  eraserTriggerMode = 'confirm',
+  onSetEraserTriggerMode,
   isMagicGrabActive,
   onSetMagicGrabActive,
   magicGrabMode = 'touch',
@@ -565,6 +570,19 @@ export const TopBarRibbon: React.FC<TopBarRibbonProps> = ({
   const writingGuideAnchorRef = useRef<HTMLDivElement | null>(null);
   const [showAutoStraightenInfo, setShowAutoStraightenInfo] = useState(false);
   const autoStraightenAnchorRef = useRef<HTMLDivElement | null>(null);
+  const [showEraserSettingsMenu, setShowEraserSettingsMenu] = useState(false);
+  const eraserSettingsAnchorRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    setShowEraserSettingsMenu(false);
+  }, [
+    mode,
+    penType,
+    isMagicGrabActive,
+    isPictureCopyActive,
+    isGeometricEraserActive,
+    isDictateEraserActive,
+  ]);
 
   // PDF Editor formatting popups & font size draft
   const [showPdfFontSizeMenu, setShowPdfFontSizeMenu] = useState(false);
@@ -1368,6 +1386,126 @@ export const TopBarRibbon: React.FC<TopBarRibbonProps> = ({
           }}
         />
         <span className="font-mono text-[11px] text-slate-500">{eraserSize}px</span>
+      </div>
+
+      {/* Eraser Timing Settings (Applies across Edit, Drawing, Geometric, and Dictate modes; persisted in cookies) */}
+      <div
+        ref={eraserSettingsAnchorRef}
+        className="flex items-center pl-2 border-l border-slate-200 dark:border-slate-800"
+      >
+        <button
+          type="button"
+          data-testid="eraser-settings-btn"
+          onClick={() => setShowEraserSettingsMenu((prev) => !prev)}
+          title="Configure when erased items are deleted (Erase on Confirm, Erase on Lift, or Erase on Touch)"
+          className={`flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs font-medium transition-colors whitespace-nowrap ${
+            showEraserSettingsMenu
+              ? 'bg-rose-50 dark:bg-rose-950/60 border-rose-400 dark:border-rose-600 text-rose-700 dark:text-rose-200 shadow-xs'
+              : 'bg-slate-100 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-200/70 dark:hover:bg-slate-700/70'
+          }`}
+        >
+          <Sliders className="w-3.5 h-3.5 text-rose-600 dark:text-rose-400 shrink-0" />
+          <span>Settings</span>
+          <span className="px-1.5 py-0.5 rounded bg-white/90 dark:bg-slate-900/90 text-[10px] font-semibold text-rose-700 dark:text-rose-300 border border-rose-200/70 dark:border-rose-800/70">
+            {eraserTriggerMode === 'touch'
+              ? 'Erase on Touch'
+              : eraserTriggerMode === 'lift'
+              ? 'Erase on Lift'
+              : 'Erase on Confirm'}
+          </span>
+          <ChevronDown className="w-3 h-3 opacity-70 shrink-0" />
+        </button>
+
+        {showEraserSettingsMenu && (
+          <AnchoredScreenPopup
+            anchorRef={eraserSettingsAnchorRef}
+            placement="bottom"
+            align="start"
+            gap={8}
+            zIndexClass="z-[9995]"
+            onClose={() => setShowEraserSettingsMenu(false)}
+          >
+            <div
+              data-testid="eraser-settings-popover"
+              onMouseDown={(e) => e.stopPropagation()}
+              className="ui-scale-target w-80 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl shadow-2xl p-3.5 space-y-2.5 text-xs"
+            >
+              <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-100 dark:border-slate-800">
+                <span className="font-semibold text-slate-900 dark:text-slate-100 text-sm">
+                  Eraser Settings
+                </span>
+                <span className="text-[10px] font-medium text-slate-500 dark:text-slate-400">
+                  Applies to all erasers
+                </span>
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                  When to erase
+                </div>
+                {(
+                  [
+                    {
+                      id: 'confirm' as EraserTriggerMode,
+                      label: 'Erase on Confirm',
+                      desc: 'Highlights touched items in red and asks you to confirm deletion.',
+                    },
+                    {
+                      id: 'lift' as EraserTriggerMode,
+                      label: 'Erase on Lift',
+                      desc: 'Previews touched items while dragging and erases when you lift.',
+                    },
+                    {
+                      id: 'touch' as EraserTriggerMode,
+                      label: 'Erase on Touch',
+                      desc: 'Erases items immediately the moment your eraser touches them.',
+                    },
+                  ] as const
+                ).map((opt) => {
+                  const isSelected = eraserTriggerMode === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      data-testid={`eraser-trigger-${opt.id}`}
+                      onClick={() => {
+                        onSetEraserTriggerMode?.(opt.id);
+                        setShowEraserSettingsMenu(false);
+                      }}
+                      className={`w-full text-left p-2.5 rounded-lg border transition-colors flex items-start gap-2.5 ${
+                        isSelected
+                          ? 'bg-rose-50 dark:bg-rose-950/50 border-rose-400 dark:border-rose-600 text-rose-950 dark:text-rose-100'
+                          : 'bg-slate-50/70 dark:bg-slate-800/50 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800'
+                      }`}
+                    >
+                      <span
+                        className={`mt-0.5 w-3.5 h-3.5 rounded-full border-2 flex items-center justify-center shrink-0 ${
+                          isSelected
+                            ? 'border-rose-600 dark:border-rose-400'
+                            : 'border-slate-400 dark:border-slate-500'
+                        }`}
+                      >
+                        {isSelected && (
+                          <span className="w-1.5 h-1.5 rounded-full bg-rose-600 dark:bg-rose-400" />
+                        )}
+                      </span>
+                      <div className="min-w-0">
+                        <div className="font-semibold leading-tight">{opt.label}</div>
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 leading-snug">
+                          {opt.desc}
+                        </div>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="pt-1.5 border-t border-slate-100 dark:border-slate-800 text-[11px] text-slate-500 dark:text-slate-400">
+                Saved automatically to your browser preferences across Edit, Drawing, Geometric, and Dictate modes.
+              </div>
+            </div>
+          </AnchoredScreenPopup>
+        )}
       </div>
     </>
   );

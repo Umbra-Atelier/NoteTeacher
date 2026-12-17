@@ -60,6 +60,8 @@ export type ShapeType =
 
 export type EraserType = 'scrub' | 'select' | 'circle';
 
+export type EraserTriggerMode = 'confirm' | 'lift' | 'touch';
+
 export type MagicGrabMode = 'touch' | 'contained' | 'not_contained';
 
 export type AngleNegativeDirection = 'clockwise' | 'counter_clockwise';

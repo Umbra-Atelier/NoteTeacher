@@ -505,7 +505,8 @@ export function circleErasePage(
   shapes: GeometricShape[],
   cx: number,
   cy: number,
-  radius: number
+  radius: number,
+  immediateDelete: boolean = false
 ): {
   strokes: CanvasStroke[];
   shapes: GeometricShape[];
@@ -540,9 +541,12 @@ export function circleErasePage(
 
     didModify = true;
     if (runs.length === 1 && runs[0].inside) {
-      nextStrokes.push({ ...s, isGhosted: true });
+      if (!immediateDelete) {
+        nextStrokes.push({ ...s, isGhosted: true });
+      }
     } else {
       for (const run of runs) {
+        if (immediateDelete && run.inside) continue;
         nextStrokes.push({
           ...s,
           id: nextFragId(s.id.split('__p')[0]),
@@ -597,6 +601,7 @@ export function circleErasePage(
     for (const res of splitResults) {
       for (const run of res.runs) {
         if (run.points.length < 2) continue;
+        if (immediateDelete && run.inside) continue;
         const bounds = computePointsBounds(run.points);
         nextShapes.push({
           id: nextFragId(baseId),
@@ -639,7 +644,8 @@ export function sweepCircleErase(
   shapes: GeometricShape[],
   from: { x: number; y: number } | null,
   to: { x: number; y: number },
-  radius: number
+  radius: number,
+  immediateDelete: boolean = false
 ): {
   strokes: CanvasStroke[];
   shapes: GeometricShape[];
@@ -647,7 +653,7 @@ export function sweepCircleErase(
 } {
   const r = Math.max(2, radius);
   if (!from) {
-    return circleErasePage(pageId, strokes, shapes, to.x, to.y, r);
+    return circleErasePage(pageId, strokes, shapes, to.x, to.y, r, immediateDelete);
   }
 
   const dist = Math.hypot(to.x - from.x, to.y - from.y);
@@ -662,7 +668,15 @@ export function sweepCircleErase(
     const t = i / steps;
     const cx = from.x + (to.x - from.x) * t;
     const cy = from.y + (to.y - from.y) * t;
-    const res = circleErasePage(pageId, curStrokes, curShapes, cx, cy, r);
+    const res = circleErasePage(
+      pageId,
+      curStrokes,
+      curShapes,
+      cx,
+      cy,
+      r,
+      immediateDelete
+    );
     curStrokes = res.strokes;
     curShapes = res.shapes;
     if (res.didModify) anyModified = true;

@@ -23,6 +23,7 @@ import {
   PenType,
   ShapeType,
   EraserType,
+  EraserTriggerMode,
   CanvasStroke,
   GeometricShape,
   DesmosBox,
@@ -53,6 +54,7 @@ import {
   PdfImageElement,
   WritingGuideConfig,
 } from './types';
+import { getEraserTriggerCookie, setEraserTriggerCookie } from './utils/cookieUtils';
 import { extractNativePdfPageElements } from './utils/pdfNativeExtractor';
 import { useSpeechDictation } from './utils/speechDictation';
 import { TopBarRibbon } from './components/TopBarRibbon';
@@ -240,6 +242,12 @@ export default function App() {
   // Edit / Eraser, Magic Grab & Clipboard state
   const [eraserType, setEraserType] = useState<EraserType>('scrub');
   const [eraserSize, setEraserSize] = useState<number>(24);
+  const [eraserTriggerMode, setEraserTriggerMode] = useState<EraserTriggerMode>(() =>
+    getEraserTriggerCookie()
+  );
+  const eraserTriggerModeRef = useRef<EraserTriggerMode>(eraserTriggerMode);
+  eraserTriggerModeRef.current = eraserTriggerMode;
+  const touchEraseUndoSavedRef = useRef<boolean>(false);
   const [isMagicGrabActive, setIsMagicGrabActive] = useState<boolean>(false);
   const [magicGrabMode, setMagicGrabMode] = useState<MagicGrabMode>('touch');
   const [keepEmptyBox, setKeepEmptyBox] = useState<boolean>(false);
@@ -1905,6 +1913,7 @@ export default function App() {
 
   // Push structural-sharing snapshot to undo stack (<0.1ms so rapid stylus taps never stall)
   const saveSnapshot = useCallback(() => {
+    touchEraseUndoSavedRef.current = false;
     setHistoryStack((prev) => [
       ...prev.slice(-25),
       {
@@ -1924,6 +1933,7 @@ export default function App() {
   // Undo / Redo
   const handleUndo = useCallback(() => {
     preEraseBackupRef.current = null;
+    touchEraseUndoSavedRef.current = false;
     if (historyStack.length === 0) return;
     const previous = historyStack[historyStack.length - 1];
     setRedoStack((prev) => [
@@ -1957,6 +1967,7 @@ export default function App() {
 
   const handleRedo = useCallback(() => {
     preEraseBackupRef.current = null;
+    touchEraseUndoSavedRef.current = false;
     if (redoStack.length === 0) return;
     const next = redoStack[redoStack.length - 1];
     setHistoryStack((prev) => [
@@ -2381,6 +2392,7 @@ export default function App() {
   // Un-ghost / restore unconfirmed partial erases on mode or page switch so nothing is ever lost or translucent
   useEffect(() => {
     if (isViewerTab) return;
+    touchEraseUndoSavedRef.current = false;
     if (preEraseBackupRef.current) {
       const backup = preEraseBackupRef.current;
       strokesRef.current = backup.strokes;
@@ -2703,6 +2715,39 @@ export default function App() {
     }
   };
 
+  const handleSetEraserTriggerMode = useCallback((nextMode: EraserTriggerMode) => {
+    setEraserTriggerMode(nextMode);
+    eraserTriggerModeRef.current = nextMode;
+    setEraserTriggerCookie(nextMode);
+    touchEraseUndoSavedRef.current = false;
+    if (nextMode !== 'confirm') {
+      if (preEraseBackupRef.current) {
+        const backup = preEraseBackupRef.current;
+        strokesRef.current = backup.strokes;
+        shapesRef.current = backup.shapes;
+        setStrokes(backup.strokes);
+        setShapes(backup.shapes);
+        preEraseBackupRef.current = null;
+      } else {
+        setStrokes((prev) =>
+          prev.some((s) => s.isGhosted)
+            ? prev.map((s) => (s.isGhosted ? { ...s, isGhosted: false } : s))
+            : prev
+        );
+        setShapes((prev) =>
+          prev.some((sh) => sh.isGhosted)
+            ? prev.map((sh) => (sh.isGhosted ? { ...sh, isGhosted: false } : sh))
+            : prev
+        );
+        setDictatedTextBoxes((prev) =>
+          prev.some((b) => b.isGhosted)
+            ? prev.map((b) => (b.isGhosted ? { ...b, isGhosted: false } : b))
+            : prev
+        );
+      }
+    }
+  }, []);
+
   const handleCircleEraseSweep = useCallback(
     (
       pageId: string,
@@ -2710,12 +2755,40 @@ export default function App() {
       to: { x: number; y: number },
       radius: number
     ): boolean => {
+      const immediateDelete = eraserTriggerModeRef.current === 'touch';
       const curStrokes = strokesRef.current;
       const curShapes = shapesRef.current;
-      const result = sweepCircleErase(pageId, curStrokes, curShapes, from, to, radius);
+      const result = sweepCircleErase(
+        pageId,
+        curStrokes,
+        curShapes,
+        from,
+        to,
+        radius,
+        immediateDelete
+      );
       if (!result.didModify) return false;
 
-      if (!preEraseBackupRef.current) {
+      if (immediateDelete) {
+        if (!touchEraseUndoSavedRef.current) {
+          touchEraseUndoSavedRef.current = true;
+          const curLatest = latestSyncStateRef.current;
+          setHistoryStack((prev) => [
+            ...prev.slice(-25),
+            {
+              strokes: [...curStrokes],
+              shapes: [...curShapes],
+              graphs: [...curLatest.graphs],
+              calculators: [...curLatest.calculators],
+              images: [...curLatest.images],
+              dictatedTextBoxes: [...curLatest.dictatedTextBoxes],
+              pdfTextElements: [...curLatest.pdfTextElements],
+              pdfImageElements: [...curLatest.pdfImageElements],
+            },
+          ]);
+          setRedoStack([]);
+        }
+      } else if (!preEraseBackupRef.current) {
         preEraseBackupRef.current = {
           strokes: [...curStrokes],
           shapes: [...curShapes],
@@ -2731,11 +2804,83 @@ export default function App() {
     []
   );
 
+  const handleImmediateEraseItems = useCallback(
+    (
+      strokeIds: string[],
+      shapeIds: string[],
+      dictateIds: string[] = [],
+      isSingleShot: boolean = false
+    ) => {
+      const sSet = new Set(strokeIds);
+      const shSet = new Set(shapeIds);
+      const dSet = new Set(dictateIds);
+      const curStrokes = strokesRef.current;
+      const curShapes = shapesRef.current;
+      const curDictate = dictatedTextBoxesRef.current;
+
+      const hasStrokeMatch = sSet.size > 0 && curStrokes.some((s) => sSet.has(s.id));
+      const hasShapeMatch = shSet.size > 0 && curShapes.some((sh) => shSet.has(sh.id));
+      const hasDictateMatch = dSet.size > 0 && curDictate.some((b) => dSet.has(b.id));
+      if (!hasStrokeMatch && !hasShapeMatch && !hasDictateMatch) return;
+
+      if (isSingleShot || !touchEraseUndoSavedRef.current) {
+        touchEraseUndoSavedRef.current = !isSingleShot;
+        const curLatest = latestSyncStateRef.current;
+        setHistoryStack((prev) => [
+          ...prev.slice(-25),
+          {
+            strokes: curStrokes.map((s) => (s.isGhosted ? { ...s, isGhosted: false } : s)),
+            shapes: curShapes.map((sh) => (sh.isGhosted ? { ...sh, isGhosted: false } : sh)),
+            graphs: [...curLatest.graphs],
+            calculators: [...curLatest.calculators],
+            images: [...curLatest.images],
+            dictatedTextBoxes: curDictate.map((b) =>
+              b.isGhosted ? { ...b, isGhosted: false } : b
+            ),
+            pdfTextElements: [...curLatest.pdfTextElements],
+            pdfImageElements: [...curLatest.pdfImageElements],
+          },
+        ]);
+        setRedoStack([]);
+      }
+
+      if (hasStrokeMatch) {
+        const nextStrokes = curStrokes.filter((s) => !sSet.has(s.id));
+        strokesRef.current = nextStrokes;
+        setStrokes(nextStrokes);
+      }
+      if (hasShapeMatch) {
+        const nextShapes = curShapes.filter((sh) => !shSet.has(sh.id));
+        shapesRef.current = nextShapes;
+        setShapes(nextShapes);
+      }
+      if (hasDictateMatch) {
+        if (activeDictateBoxIdRef.current && dSet.has(activeDictateBoxIdRef.current)) {
+          stopDictation();
+          setActiveDictateBoxId(null);
+        }
+        setSelectedDictateBoxId((prev) => (prev && dSet.has(prev) ? null : prev));
+        if (editingDictateBoxIdRef.current && dSet.has(editingDictateBoxIdRef.current)) {
+          setEditingDictateBoxId(null);
+        }
+        const nextDictate = curDictate.filter((b) => !dSet.has(b.id));
+        dictatedTextBoxesRef.current = nextDictate;
+        setDictatedTextBoxes(nextDictate);
+      }
+    },
+    [stopDictation]
+  );
+
+  const handleEndImmediateEraseGesture = useCallback(() => {
+    touchEraseUndoSavedRef.current = false;
+  }, []);
+
   const handleConfirmDeleteGhosted = (selected?: {
     strokeIds: string[];
     shapeIds: string[];
     dictateIds?: string[];
   }) => {
+    touchEraseUndoSavedRef.current = false;
     const backup = preEraseBackupRef.current;
     if (backup) {
       setHistoryStack((prev) => [
@@ -2747,11 +2892,28 @@ export default function App() {
           calculators: [...calculators],
           images: [...images],
           dictatedTextBoxes: [...dictatedTextBoxes],
+          pdfTextElements: [...pdfTextElements],
+          pdfImageElements: [...pdfImageElements],
         },
       ]);
       setRedoStack([]);
     } else {
-      saveSnapshot();
+      setHistoryStack((prev) => [
+        ...prev.slice(-25),
+        {
+          strokes: strokes.map((s) => (s.isGhosted ? { ...s, isGhosted: false } : s)),
+          shapes: shapes.map((sh) => (sh.isGhosted ? { ...sh, isGhosted: false } : sh)),
+          graphs: [...graphs],
+          calculators: [...calculators],
+          images: [...images],
+          dictatedTextBoxes: dictatedTextBoxes.map((b) =>
+            b.isGhosted ? { ...b, isGhosted: false } : b
+          ),
+          pdfTextElements: [...pdfTextElements],
+          pdfImageElements: [...pdfImageElements],
+        },
+      ]);
+      setRedoStack([]);
     }
     preEraseBackupRef.current = null;
 
@@ -4990,6 +5152,7 @@ export default function App() {
               shapeFillOpacity={0}
               eraserType="scrub"
               eraserSize={24}
+              eraserTriggerMode={eraserTriggerMode}
               isMagicGrabActive={false}
               magicGrabMode="touch"
               isPictureCopyActive={false}
@@ -5115,6 +5278,8 @@ export default function App() {
         onSetEraserType={setEraserType}
         eraserSize={eraserSize}
         onSetEraserSize={setEraserSize}
+        eraserTriggerMode={eraserTriggerMode}
+        onSetEraserTriggerMode={handleSetEraserTriggerMode}
         isMagicGrabActive={isMagicGrabActive}
         onSetMagicGrabActive={setIsMagicGrabActive}
         magicGrabMode={magicGrabMode}
@@ -5472,6 +5637,7 @@ export default function App() {
                 allowNegativeAngles={allowNegativeAngles}
                 eraserType={eraserType}
                 eraserSize={eraserSize}
+                eraserTriggerMode={eraserTriggerMode}
                 isGeometricEraserActive={isGeometricEraserActive}
                 isDictateEraserActive={isDictateEraserActive}
                 isMagicGrabActive={isMagicGrabActive}
@@ -5544,6 +5710,8 @@ export default function App() {
                 onUpdateImage={handleUpdateImage}
                 onDeleteImage={handleDeleteImage}
                 onGhostItems={handleGhostItems}
+                onImmediateEraseItems={handleImmediateEraseItems}
+                onEndImmediateEraseGesture={handleEndImmediateEraseGesture}
                 onCircleEraseSweep={handleCircleEraseSweep}
                 onConfirmDeleteGhosted={handleConfirmDeleteGhosted}
                 onCancelGhosted={handleCancelGhosted}

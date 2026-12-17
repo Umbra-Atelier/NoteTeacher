@@ -7,6 +7,7 @@ import {
   PenType,
   ShapeType,
   EraserType,
+  EraserTriggerMode,
   CanvasStroke,
   GeometricShape,
   DesmosBox,
@@ -126,6 +127,7 @@ interface CanvasStageProps {
   // Edit / Eraser props
   eraserType: EraserType;
   eraserSize: number;
+  eraserTriggerMode?: EraserTriggerMode;
   isGeometricEraserActive?: boolean;
   isDictateEraserActive?: boolean;
   isMagicGrabActive: boolean;
@@ -231,8 +233,15 @@ interface CanvasStageProps {
   onUpdateImage?: (id: string, updated: Partial<CanvasImage>) => void;
   onDeleteImage?: (id: string) => void;
 
-  // Eraser Ghosting, Partial Circle Carving & Commit
+  // Eraser Ghosting, Partial Circle Carving, Immediate Erase & Commit
   onGhostItems: (strokeIds: string[], shapeIds: string[], dictateIds?: string[]) => void;
+  onImmediateEraseItems?: (
+    strokeIds: string[],
+    shapeIds: string[],
+    dictateIds?: string[],
+    isSingleShot?: boolean
+  ) => void;
+  onEndImmediateEraseGesture?: () => void;
   onCircleEraseSweep?: (
     from: { x: number; y: number } | null,
     to: { x: number; y: number },
@@ -537,6 +546,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
   allowNegativeAngles = false,
   eraserType,
   eraserSize,
+  eraserTriggerMode = 'confirm',
   isGeometricEraserActive = false,
   isDictateEraserActive = false,
   isMagicGrabActive,
@@ -618,6 +628,8 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
   onUpdateImage,
   onDeleteImage,
   onGhostItems,
+  onImmediateEraseItems,
+  onEndImmediateEraseGesture,
   onCircleEraseSweep,
   onConfirmDeleteGhosted,
   onCancelGhosted,
@@ -1195,6 +1207,18 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
   const lastCircleErasePosRef = useRef<{ x: number; y: number } | null>(null);
   const isCircleErasingRef = useRef<boolean>(false);
   const hasGhostedInCurrentGestureRef = useRef<boolean>(false);
+  const eraserTriggerModeRef = useRef<EraserTriggerMode>(eraserTriggerMode);
+  eraserTriggerModeRef.current = eraserTriggerMode;
+  const onEndImmediateEraseGestureRef = useRef(onEndImmediateEraseGesture);
+  onEndImmediateEraseGestureRef.current = onEndImmediateEraseGesture;
+  const onConfirmDeleteGhostedRef = useRef(onConfirmDeleteGhosted);
+  onConfirmDeleteGhostedRef.current = onConfirmDeleteGhosted;
+
+  useEffect(() => {
+    if (eraserTriggerMode !== 'confirm') {
+      setEraserPromptPos(null);
+    }
+  }, [eraserTriggerMode]);
 
   // Live in-progress overlay streaming throttling refs
   const liveOverlayThrottleRef = useRef<number>(0);
@@ -1385,6 +1409,8 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
   );
   const ghostedCount =
     ghostedStrokes.length + ghostedShapes.length + ghostedDictatedBoxes.length;
+  const ghostedCountRef = useRef<number>(ghostedCount);
+  ghostedCountRef.current = ghostedCount;
 
   const isNavToolOverride =
     (touchInputMode === 'stylus_and_hand' || touchInputMode === 'stylus_only') &&
@@ -1547,6 +1573,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     isCircleErasingRef.current = false;
     lastCircleErasePosRef.current = null;
     hasGhostedInCurrentGestureRef.current = false;
+    onEndImmediateEraseGestureRef.current?.();
     setLassoStart(null);
     setLassoCurrent(null);
     setPhotoCropStart(null);
@@ -4015,6 +4042,31 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       if (activePointerIdRef.current === e.pointerId) {
         if (isDrawingRef.current) {
           commitActiveDrawingStrokeRef.current();
+        } else if (isAnyEraseActive) {
+          isCircleErasingRef.current = false;
+          lastCircleErasePosRef.current = null;
+          setEraserCirclePos(null);
+          setEraserSelectStart(null);
+          setEraserSelectCurrent(null);
+          const curTrigger = eraserTriggerModeRef.current;
+          if (curTrigger === 'touch') {
+            onEndImmediateEraseGestureRef.current?.();
+            setEraserPromptPos(null);
+            hasGhostedInCurrentGestureRef.current = false;
+          } else if (ghostedCountRef.current > 0 || hasGhostedInCurrentGestureRef.current) {
+            if (curTrigger === 'lift') {
+              onConfirmDeleteGhostedRef.current();
+              setEraserPromptPos(null);
+            } else {
+              setEraserPromptPos(
+                lastScrubPosRef.current || {
+                  x: Math.min(window.innerWidth - 140, Math.max(140, e.clientX)),
+                  y: Math.max(80, e.clientY - 24),
+                }
+              );
+            }
+            hasGhostedInCurrentGestureRef.current = false;
+          }
         }
         activePointerIdRef.current = null;
       }
@@ -4119,7 +4171,10 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     if (isAnyEraseActive && !isCircleEraseActive) {
       if (eraserType === 'select' && eraserSelectStart) {
         setEraserSelectCurrent({ x, y });
-      } else if (e.buttons === 1) {
+      } else if (
+        (e.buttons & 1) !== 0 ||
+        (e.pointerType !== 'mouse' && activePointerIdRef.current === e.pointerId)
+      ) {
         scrubEraseAt(x, y, e.clientX, e.clientY);
       }
       return;
@@ -4230,11 +4285,13 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     const ghostedDictateIds: string[] = [];
 
     pageStrokes.forEach((s) => {
+      if (s.isGhosted) return;
       const hit = s.points.some((p) => Math.hypot(p.x - x, p.y - y) <= r + s.width / 2);
       if (hit) ghostedStrokeIds.push(s.id);
     });
 
     pageShapes.forEach((sh) => {
+      if (sh.isGhosted) return;
       if (sh.type === 'polyline' && sh.points && sh.points.length > 0) {
         const tol = r + (sh.strokeWidth || 2) / 2 + 4;
         let hit = false;
@@ -4279,6 +4336,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     });
 
     pageDictatedTextBoxes.forEach((box) => {
+      if (box.isGhosted) return;
       if (isPointInRotatedBox(x, y, box.x, box.y, box.width, box.height, box.rotation || 0, r + 4)) {
         ghostedDictateIds.push(box.id);
       }
@@ -4289,14 +4347,19 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       ghostedShapeIds.length > 0 ||
       ghostedDictateIds.length > 0
     ) {
-      onGhostItems(ghostedStrokeIds, ghostedShapeIds, ghostedDictateIds);
-      hasGhostedInCurrentGestureRef.current = true;
-      const cx = clientX ?? x;
-      const cy = clientY ?? y;
-      lastScrubPosRef.current = {
-        x: Math.min(window.innerWidth - 140, Math.max(140, cx)),
-        y: Math.max(80, cy - 28),
-      };
+      if (eraserTriggerModeRef.current === 'touch') {
+        onImmediateEraseItems?.(ghostedStrokeIds, ghostedShapeIds, ghostedDictateIds, false);
+        hasGhostedInCurrentGestureRef.current = false;
+      } else {
+        onGhostItems(ghostedStrokeIds, ghostedShapeIds, ghostedDictateIds);
+        hasGhostedInCurrentGestureRef.current = true;
+        const cx = clientX ?? x;
+        const cy = clientY ?? y;
+        lastScrubPosRef.current = {
+          x: Math.min(window.innerWidth - 140, Math.max(140, cx)),
+          y: Math.max(80, cy - 28),
+        };
+      }
     }
   };
 
@@ -4643,8 +4706,18 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
           ghostedShapeIds.length > 0 ||
           ghostedDictateIds.length > 0
         ) {
-          onGhostItems(ghostedStrokeIds, ghostedShapeIds, ghostedDictateIds);
-          setEraserPromptPos({ x: e.clientX, y: Math.max(80, e.clientY - 24) });
+          if (eraserTriggerModeRef.current === 'confirm') {
+            onGhostItems(ghostedStrokeIds, ghostedShapeIds, ghostedDictateIds);
+            setEraserPromptPos({ x: e.clientX, y: Math.max(80, e.clientY - 24) });
+          } else {
+            onImmediateEraseItems?.(
+              ghostedStrokeIds,
+              ghostedShapeIds,
+              ghostedDictateIds,
+              true
+            );
+            setEraserPromptPos(null);
+          }
         }
         setEraserSelectStart(null);
         setEraserSelectCurrent(null);
@@ -4656,23 +4729,41 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
         } else {
           setEraserCirclePos({ x, y });
         }
-        if (ghostedCount > 0 || hasGhostedInCurrentGestureRef.current) {
-          setEraserPromptPos(
-            lastScrubPosRef.current || {
-              x: Math.min(window.innerWidth - 140, Math.max(140, e.clientX)),
-              y: Math.max(80, e.clientY - eraserSize / 2 - 12),
-            }
-          );
+        const curTrigger = eraserTriggerModeRef.current;
+        if (curTrigger === 'touch') {
+          onEndImmediateEraseGesture?.();
+          setEraserPromptPos(null);
+        } else if (ghostedCount > 0 || hasGhostedInCurrentGestureRef.current) {
+          if (curTrigger === 'lift') {
+            onConfirmDeleteGhosted();
+            setEraserPromptPos(null);
+          } else {
+            setEraserPromptPos(
+              lastScrubPosRef.current || {
+                x: Math.min(window.innerWidth - 140, Math.max(140, e.clientX)),
+                y: Math.max(80, e.clientY - eraserSize / 2 - 12),
+              }
+            );
+          }
         }
         hasGhostedInCurrentGestureRef.current = false;
       } else if (eraserType === 'scrub') {
-        if (ghostedCount > 0 || hasGhostedInCurrentGestureRef.current) {
-          setEraserPromptPos(
-            lastScrubPosRef.current || {
-              x: Math.min(window.innerWidth - 140, Math.max(140, e.clientX)),
-              y: Math.max(80, e.clientY - 24),
-            }
-          );
+        const curTrigger = eraserTriggerModeRef.current;
+        if (curTrigger === 'touch') {
+          onEndImmediateEraseGesture?.();
+          setEraserPromptPos(null);
+        } else if (ghostedCount > 0 || hasGhostedInCurrentGestureRef.current) {
+          if (curTrigger === 'lift') {
+            onConfirmDeleteGhosted();
+            setEraserPromptPos(null);
+          } else {
+            setEraserPromptPos(
+              lastScrubPosRef.current || {
+                x: Math.min(window.innerWidth - 140, Math.max(140, e.clientX)),
+                y: Math.max(80, e.clientY - 24),
+              }
+            );
+          }
         }
         hasGhostedInCurrentGestureRef.current = false;
       }
@@ -5235,13 +5326,22 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     isCircleErasingRef.current = false;
     lastCircleErasePosRef.current = null;
     setEraserCirclePos(null);
-    if (hasGhostedInCurrentGestureRef.current) {
-      setEraserPromptPos(
-        lastScrubPosRef.current || {
-          x: Math.min(window.innerWidth - 140, Math.max(140, e.clientX || window.innerWidth / 2)),
-          y: Math.max(80, (e.clientY || 120) - 24),
-        }
-      );
+    if (eraserTriggerModeRef.current === 'touch') {
+      onEndImmediateEraseGesture?.();
+      setEraserPromptPos(null);
+      hasGhostedInCurrentGestureRef.current = false;
+    } else if (hasGhostedInCurrentGestureRef.current) {
+      if (eraserTriggerModeRef.current === 'lift') {
+        onConfirmDeleteGhosted();
+        setEraserPromptPos(null);
+      } else {
+        setEraserPromptPos(
+          lastScrubPosRef.current || {
+            x: Math.min(window.innerWidth - 140, Math.max(140, e.clientX || window.innerWidth / 2)),
+            y: Math.max(80, (e.clientY || 120) - 24),
+          }
+        );
+      }
       hasGhostedInCurrentGestureRef.current = false;
     }
     // Preserve hardware pen points on interruption; abort touch strokes if pinching or mark cancel metadata
