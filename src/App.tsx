@@ -797,13 +797,77 @@ export default function App() {
     }
   }, []);
 
+  const syncVisiblePagesFromViewport = useCallback(() => {
+    const mainEl = mainScrollRef.current;
+    const allPages = pagesRef.current;
+    if (!mainEl || allPages.length === 0) return;
+
+    const mRect = mainEl.getBoundingClientRect();
+    if (mRect.height <= 2 || mRect.width <= 2) return;
+
+    // O(log N) binary search to find the first vertically ordered page overlapping [mRect.top, mRect.bottom]
+    let lo = 0;
+    let hi = allPages.length - 1;
+    let firstVisibleIdx = allPages.length;
+    let fallbackLinear = false;
+
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      const el = pageRefsMapRef.current.get(allPages[mid].id);
+      if (!el) {
+        fallbackLinear = true;
+        break;
+      }
+      const r = el.getBoundingClientRect();
+      if (r.bottom > mRect.top + 1) {
+        firstVisibleIdx = mid;
+        hi = mid - 1;
+      } else {
+        lo = mid + 1;
+      }
+    }
+
+    const nextVisible = new Set<string>();
+    const startIdx = fallbackLinear ? 0 : firstVisibleIdx;
+    for (let i = startIdx; i < allPages.length; i++) {
+      const page = allPages[i];
+      const el = pageRefsMapRef.current.get(page.id);
+      if (!el) continue;
+      const r = el.getBoundingClientRect();
+      if (!fallbackLinear && r.top >= mRect.bottom - 1) {
+        break;
+      }
+      const overlapH = Math.min(r.bottom, mRect.bottom) - Math.max(r.top, mRect.top);
+      if (overlapH > 1) {
+        nextVisible.add(page.id);
+      }
+    }
+
+    if (nextVisible.size === 0) {
+      const curId = currentPageIdRef.current;
+      if (curId && allPages.some((p) => p.id === curId)) {
+        nextVisible.add(curId);
+      } else {
+        nextVisible.add(allPages[0].id);
+      }
+    }
+
+    setVisiblePageIds((prev) => {
+      if (prev.size === nextVisible.size && Array.from(nextVisible).every((id) => prev.has(id))) {
+        return prev;
+      }
+      return nextVisible;
+    });
+  }, []);
+
   const updateScrollPageIndicator = useCallback(() => {
     if (scrollPageRafRef.current !== null) return;
     scrollPageRafRef.current = requestAnimationFrame(() => {
       scrollPageRafRef.current = null;
       computeScrollPageIndicatorNow();
+      syncVisiblePagesFromViewport();
     });
-  }, [computeScrollPageIndicatorNow]);
+  }, [computeScrollPageIndicatorNow, syncVisiblePagesFromViewport]);
 
   useEffect(() => {
     return () => {
@@ -1248,27 +1312,21 @@ export default function App() {
           );
         });
 
-        const nextVisible = new Set<string>();
-        let bestId: string | null = null;
-        let bestRatio = 0;
-
-        pageRatiosRef.current.forEach((ratio, id) => {
-          if (ratio > 0) {
-            nextVisible.add(id);
+        const bestIdAndRatio = (() => {
+          let bestId: string | null = null;
+          let bestRatio = 0;
+          pageRatiosRef.current.forEach((ratio, id) => {
             if (ratio > bestRatio) {
               bestRatio = ratio;
               bestId = id;
             }
-          }
-        });
+          });
+          return { bestId, bestRatio };
+        })();
 
-        setVisiblePageIds((prev) => {
-          if (prev.size === nextVisible.size && Array.from(nextVisible).every((id) => prev.has(id))) {
-            return prev;
-          }
-          return nextVisible;
-        });
+        syncVisiblePagesFromViewport();
 
+        const { bestId, bestRatio } = bestIdAndRatio;
         if (!manualScrollLockRef.current && bestId) {
           const curId = currentPageIdRef.current;
           const curRatio = pageRatiosRef.current.get(curId) || 0;
@@ -1297,29 +1355,20 @@ export default function App() {
         manualScrollLockTimerRef.current = null;
       }
     };
-  }, [isViewerTab]);
+  }, [isViewerTab, syncVisiblePagesFromViewport]);
 
-  // Keep visiblePageIds & ratio map consistent when pages are added/deleted
+  // Keep visiblePageIds & ratio map consistent when pages, zoom, POV mode, or viewport size change
   useEffect(() => {
     if (isViewerTab) return;
     const validIds = new Set(pages.map((p) => p.id));
     for (const key of Array.from(pageRatiosRef.current.keys())) {
       if (!validIds.has(key)) pageRatiosRef.current.delete(key);
     }
-    setVisiblePageIds((prev) => {
-      let changed = false;
-      const next = new Set<string>();
-      prev.forEach((id) => {
-        if (validIds.has(id)) next.add(id);
-        else changed = true;
-      });
-      if (next.size === 0 && currentPageId && validIds.has(currentPageId)) {
-        next.add(currentPageId);
-        changed = true;
-      }
-      return changed ? next : prev;
+    const raf = requestAnimationFrame(() => {
+      syncVisiblePagesFromViewport();
     });
-  }, [pages, currentPageId, isViewerTab]);
+    return () => cancelAnimationFrame(raf);
+  }, [pages, currentPageId, isViewerTab, isFullPovMode, povZoomFactor, mainViewportSize, syncVisiblePagesFromViewport]);
 
   // Helper to compute exact Teacher camera + Full POV + vertical scroll fraction payload
   const buildCameraSyncPayload = useCallback(
@@ -1473,8 +1522,9 @@ export default function App() {
     mainEl.scrollLeft = 0;
 
     computeScrollPageIndicatorNow();
+    syncVisiblePagesFromViewport();
     syncCameraNow();
-  }, [isFullPovMode, computeScrollPageIndicatorNow, syncCameraNow]);
+  }, [isFullPovMode, computeScrollPageIndicatorNow, syncVisiblePagesFromViewport, syncCameraNow]);
 
   // Track exact pixel dimensions & POV state of Teacher's active page sheet container
   const isCurrentPageVisible = visiblePageIds.has(currentPageId);
@@ -5470,11 +5520,9 @@ export default function App() {
             currentPageIdRef.current = targetPage.id;
             setCurrentPageId(targetPage.id);
             setVisiblePageIds((prev) => {
-              const targetIdx = pages.findIndex((p) => p.id === targetPage!.id);
+              if (prev.has(targetPage!.id)) return prev;
               const next = new Set(prev);
               next.add(targetPage!.id);
-              if (targetIdx > 0) next.add(pages[targetIdx - 1].id);
-              if (targetIdx >= 0 && targetIdx < pages.length - 1) next.add(pages[targetIdx + 1].id);
               return next;
             });
           }

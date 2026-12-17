@@ -11,8 +11,8 @@ try {
 
 type PDFDoc = pdfjsLib.PDFDocumentProxy;
 
-const MAX_CONCURRENT_TILE_RENDERS = 2;
-const MAX_CACHED_TILES = 84;
+const MAX_CONCURRENT_TILE_RENDERS = 3;
+const MAX_CACHED_TILES = 96;
 const MAX_CACHED_FULL_PAGES = 6;
 
 const pdfDocsBySourceId = new Map<string, PDFDoc>();
@@ -50,6 +50,7 @@ const activeControllersByPage = new Map<string, Set<AbortController>>();
 interface QueuedTileTask {
   pageId: string;
   generation: number;
+  priority: 'high' | 'normal';
   signal?: AbortSignal;
   run: () => Promise<void>;
   cancelGracefully: () => void;
@@ -105,7 +106,8 @@ function pumpTileQueue(): void {
 function enqueueTileTask(
   pageId: string,
   signal: AbortSignal | undefined,
-  work: (effectiveSignal: AbortSignal) => Promise<string | null>
+  work: (effectiveSignal: AbortSignal) => Promise<string | null>,
+  priority: 'high' | 'normal' = 'normal'
 ): Promise<string | null> {
   if (signal?.aborted) return Promise.resolve(null);
   const generation = getPageGeneration(pageId);
@@ -143,9 +145,10 @@ function enqueueTileTask(
     };
     taskCtrl.signal.addEventListener('abort', onInternalAbort, { once: true });
 
-    pendingTileQueue.push({
+    const queuedTask: QueuedTileTask = {
       pageId,
       generation,
+      priority,
       signal: taskCtrl.signal,
       cancelGracefully: () => {
         taskCtrl.abort();
@@ -168,7 +171,17 @@ function enqueueTileTask(
           finish(null);
         }
       },
-    });
+    };
+
+    if (priority === 'high') {
+      let insertIdx = 0;
+      while (insertIdx < pendingTileQueue.length && pendingTileQueue[insertIdx].priority === 'high') {
+        insertIdx++;
+      }
+      pendingTileQueue.splice(insertIdx, 0, queuedTask);
+    } else {
+      pendingTileQueue.push(queuedTask);
+    }
 
     pumpTileQueue();
   });
@@ -435,7 +448,8 @@ export async function acquirePdfPageTile(
   row: number,
   cols: number,
   rows: number,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  priority: 'high' | 'normal' = 'normal'
 ): Promise<string | null> {
   if (signal?.aborted) return null;
   const tileKey = getPdfTileCacheKey(page.id, col, row, cols, rows);
@@ -457,7 +471,7 @@ export async function acquirePdfPageTile(
 
         const baseVp = pdfPage.getViewport({ scale: 1.0 });
         const maxNative = Math.max(baseVp.width, baseVp.height, 1);
-        const renderScale = Math.min(2.0, 2200 / maxNative);
+        const renderScale = Math.min(2.5, 2500 / maxNative);
         const fullW = Math.max(1, Math.round(baseVp.width * renderScale));
         const fullH = Math.max(1, Math.round(baseVp.height * renderScale));
 
@@ -570,7 +584,7 @@ export async function acquirePdfPageTile(
     } finally {
       disposeCanvas(canvas);
     }
-  });
+  }, priority);
 }
 
 /**
@@ -682,7 +696,7 @@ export async function resolvePdfPageDataUrl(
         if (signal?.aborted) return undefined;
         const baseVp = pdfPage.getViewport({ scale: 1.0 });
         const maxNative = Math.max(baseVp.width, baseVp.height, 1);
-        const renderScale = Math.min(2.0, 2200 / maxNative);
+        const renderScale = Math.min(2.5, 2500 / maxNative);
         const vp = pdfPage.getViewport({ scale: renderScale });
 
         canvas.width = Math.max(1, Math.round(vp.width));

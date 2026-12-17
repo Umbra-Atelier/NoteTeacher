@@ -220,7 +220,7 @@ interface VirtualizedPageSlotProps {
   onColorUsed: (hex: string) => void;
 }
 
-const STAGE_MOUNT_DELAY_MS = 40;
+const STAGE_MOUNT_DELAY_MS = 24;
 
 const VirtualizedPageSlotInner: React.FC<VirtualizedPageSlotProps> = ({
   page,
@@ -444,6 +444,12 @@ const VirtualizedPageSlotInner: React.FC<VirtualizedPageSlotProps> = ({
       return;
     }
 
+    if (isActivePage) {
+      hasMountedOnceRef.current = true;
+      setShouldMountStage(true);
+      return;
+    }
+
     settleTimerRef.current = window.setTimeout(() => {
       settleTimerRef.current = null;
       hasMountedOnceRef.current = true;
@@ -460,7 +466,7 @@ const VirtualizedPageSlotInner: React.FC<VirtualizedPageSlotProps> = ({
         readyRafRef.current = null;
       }
     };
-  }, [isVisibleInViewport, shouldMountStage, page.id]);
+  }, [isVisibleInViewport, isActivePage, shouldMountStage, page.id]);
 
   // Ensure any active loads are cancelled cleanly if slot itself unmounts
   useEffect(() => {

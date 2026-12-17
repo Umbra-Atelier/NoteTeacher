@@ -58,6 +58,7 @@ import {
 } from '../utils/touchGeometry';
 import {
   acquirePdfPageTile,
+  getCachedPdfTileUrl,
   releasePdfTile,
   releasePagePdfResources,
   resolvePdfPageDataUrl,
@@ -833,6 +834,17 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
   };
   const zoomPanRef = useRef({ zoomScale: activeZoomScale, panOffset: activePanOffset });
   zoomPanRef.current = { zoomScale: activeZoomScale, panOffset: activePanOffset };
+  const tileVisibilityRef = useRef({
+    isVisible: Boolean(isVisibleInViewport),
+    isActive: Boolean(isActivePage),
+  });
+  tileVisibilityRef.current = {
+    isVisible: Boolean(isVisibleInViewport),
+    isActive: Boolean(isActivePage),
+  };
+  const tilePovScaleRef = useRef<number>(povScale);
+  tilePovScaleRef.current = povScale;
+  const recomputeVisibleTilesRef = useRef<(() => void) | null>(null);
 
   const clearAllTileTasksAndCache = useCallback(() => {
     tileSettleTimersRef.current.forEach((timerId) => window.clearTimeout(timerId));
@@ -848,6 +860,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
 
   useEffect(() => {
     if (isAudienceViewer || template !== 'pdf') {
+      recomputeVisibleTilesRef.current = null;
       clearAllTileTasksAndCache();
       return;
     }
@@ -873,26 +886,48 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       const visBottom = Math.min(cRect.bottom, sRect.bottom, window.innerHeight);
 
       const baseW = el.clientWidth || cRect.width;
-      const baseH = el.clientHeight || cRect.height;
+      const effPovScale = baseW > 0 ? cRect.width / baseW : tilePovScaleRef.current || 1;
       const { zoomScale: curZoom, panOffset: curPan } = zoomPanRef.current;
+      const pageLeft = cRect.left + curPan.x * effPovScale;
+      const pageTop = cRect.top + curPan.y * effPovScale;
+      const pageW = cRect.width * curZoom;
+      const pageH = cRect.height * curZoom;
 
+      const { isVisible, isActive } = tileVisibilityRef.current;
+      const isActuallyOnScreen =
+        cRect.width > 10 &&
+        cRect.height > 10 &&
+        visRight > visLeft + 2 &&
+        visBottom > visTop + 2;
+      const shouldRenderWholePage = isVisible || isActive || isActuallyOnScreen;
+
+      // Render every tile of any currently visible or focused page so the full active page
+      // and all partially visible pages stay sharp, while off-screen pages remain unloaded.
       const nextKeys = new Set<string>();
-      if (visRight > visLeft + 2 && visBottom > visTop + 2 && baseW > 10 && baseH > 10) {
+      const highPriorityKeys = new Set<string>();
+
+      if (shouldRenderWholePage) {
         for (let row = 0; row < PDF_TILE_ROWS; row++) {
-          const tTop = cRect.top + curPan.y + (row / PDF_TILE_ROWS) * baseH * curZoom;
-          const tBottom = cRect.top + curPan.y + ((row + 1) / PDF_TILE_ROWS) * baseH * curZoom;
-          if (tBottom <= visTop || tTop >= visBottom) continue;
+          const tTop = pageTop + (row / PDF_TILE_ROWS) * pageH;
+          const tBottom = pageTop + ((row + 1) / PDF_TILE_ROWS) * pageH;
+          const rowVisible = isActuallyOnScreen && tBottom > visTop && tTop < visBottom;
 
           for (let col = 0; col < PDF_TILE_COLS; col++) {
-            const tLeft = cRect.left + curPan.x + (col / PDF_TILE_COLS) * baseW * curZoom;
-            const tRight = cRect.left + curPan.x + ((col + 1) / PDF_TILE_COLS) * baseW * curZoom;
-            if (tRight <= visLeft || tLeft >= visRight) continue;
-            nextKeys.add(`${col},${row}`);
+            const key = `${col},${row}`;
+            nextKeys.add(key);
+
+            if (rowVisible) {
+              const tLeft = pageLeft + (col / PDF_TILE_COLS) * pageW;
+              const tRight = pageLeft + ((col + 1) / PDF_TILE_COLS) * pageW;
+              if (tRight > visLeft && tLeft < visRight) {
+                highPriorityKeys.add(key);
+              }
+            }
           }
         }
       }
 
-      // Cancel & unload any tiles that moved outside the visible viewport
+      // Cancel & unload tiles if this page is no longer visible or focused
       const keysToRemove: string[] = [];
       for (const existingKey of Array.from(activeTileKeysRef.current)) {
         if (!nextKeys.has(existingKey)) {
@@ -930,46 +965,85 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
         });
       }
 
-      // Schedule newly entered visible tiles with brief settle so blurry edge resolves smoothly to crisp
-      for (const key of nextKeys) {
-        if (activeTileKeysRef.current.has(key)) continue;
+      // Hydrate any already-cached tiles synchronously, then queue uncached viewport tiles first
+      // followed immediately by the rest of the visible page's tiles.
+      const syncHits: Array<{ key: string; url: string }> = [];
+      const keysToSchedule: Array<{ key: string; col: number; row: number; priority: 'high' | 'normal'; delayMs: number }> = [];
+
+      const enqueueCandidate = (key: string, priority: 'high' | 'normal', delayMs: number) => {
+        if (activeTileKeysRef.current.has(key)) return;
         activeTileKeysRef.current.add(key);
 
         const [cStr, rStr] = key.split(',');
         const col = Number(cStr);
         const row = Number(rStr);
 
+        const cachedUrl = getCachedPdfTileUrl(pageId, col, row, PDF_TILE_COLS, PDF_TILE_ROWS);
+        if (cachedUrl) {
+          syncHits.push({ key, url: cachedUrl });
+          return;
+        }
+        keysToSchedule.push({ key, col, row, priority, delayMs });
+      };
+
+      for (const key of highPriorityKeys) {
+        enqueueCandidate(key, 'high', 4);
+      }
+      for (const key of nextKeys) {
+        if (!highPriorityKeys.has(key)) {
+          enqueueCandidate(key, 'normal', 20);
+        }
+      }
+
+      if (syncHits.length > 0) {
+        setLoadedTiles((prev) => {
+          let changed = false;
+          const next = { ...prev };
+          for (const hit of syncHits) {
+            if (next[hit.key]?.url !== hit.url) {
+              next[hit.key] = { url: hit.url, ready: false };
+              changed = true;
+            }
+          }
+          return changed ? next : prev;
+        });
+      }
+
+      for (const item of keysToSchedule) {
         const timerId = window.setTimeout(() => {
-          tileSettleTimersRef.current.delete(key);
-          if (isDisposed || !activeTileKeysRef.current.has(key)) return;
+          tileSettleTimersRef.current.delete(item.key);
+          if (isDisposed || !activeTileKeysRef.current.has(item.key)) return;
 
           const ctrl = new AbortController();
-          tileAbortControllersRef.current.set(key, ctrl);
+          tileAbortControllersRef.current.set(item.key, ctrl);
 
           void acquirePdfPageTile(
             pageDescRef.current,
-            col,
-            row,
+            item.col,
+            item.row,
             PDF_TILE_COLS,
             PDF_TILE_ROWS,
-            ctrl.signal
+            ctrl.signal,
+            item.priority
           ).then((url) => {
-            if (tileAbortControllersRef.current.get(key) === ctrl) {
-              tileAbortControllersRef.current.delete(key);
+            if (tileAbortControllersRef.current.get(item.key) === ctrl) {
+              tileAbortControllersRef.current.delete(item.key);
             }
-            if (!url || ctrl.signal.aborted || isDisposed || !activeTileKeysRef.current.has(key)) {
+            if (!url || ctrl.signal.aborted || isDisposed || !activeTileKeysRef.current.has(item.key)) {
               return;
             }
             setLoadedTiles((prev) => {
-              if (prev[key]?.url === url) return prev;
-              return { ...prev, [key]: { url, ready: false } };
+              if (prev[item.key]?.url === url) return prev;
+              return { ...prev, [item.key]: { url, ready: false } };
             });
           });
-        }, 24);
+        }, item.delayMs);
 
-        tileSettleTimersRef.current.set(key, timerId);
+        tileSettleTimersRef.current.set(item.key, timerId);
       }
     };
+
+    recomputeVisibleTilesRef.current = recomputeVisibleTiles;
 
     const scheduleRecompute = () => {
       if (isDisposed || rafId !== null) return;
@@ -988,6 +1062,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
 
     return () => {
       isDisposed = true;
+      recomputeVisibleTilesRef.current = null;
       if (rafId !== null) cancelAnimationFrame(rafId);
       scrollTarget?.removeEventListener('scroll', scheduleRecompute);
       window.removeEventListener('resize', scheduleRecompute);
@@ -995,16 +1070,26 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     };
   }, [pageId, template, pdfSourceId, pdfPageNumber, pdfDataUrl, isAudienceViewer, scrollContainerRef, clearAllTileTasksAndCache]);
 
-  // Trigger tile visibility update on zoom/pan changes too
+  // Directly recompute visible & prioritized tiles whenever POV zoom, stage zoom/pan, or visibility changes
   useEffect(() => {
     if (isAudienceViewer || template !== 'pdf') return;
-    const scrollTarget = scrollContainerRef?.current || containerRef.current?.closest('main');
-    const timer = window.setTimeout(() => {
-      scrollTarget?.dispatchEvent(new Event('scroll'));
-      window.dispatchEvent(new Event('resize'));
-    }, 35);
-    return () => window.clearTimeout(timer);
-  }, [activeZoomScale, activePanOffset.x, activePanOffset.y, isAudienceViewer, template, scrollContainerRef]);
+    recomputeVisibleTilesRef.current?.();
+    const raf = requestAnimationFrame(() => {
+      recomputeVisibleTilesRef.current?.();
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [
+    povScale,
+    isFullPovMode,
+    activeZoomScale,
+    activePanOffset.x,
+    activePanOffset.y,
+    isVisibleInViewport,
+    isActivePage,
+    isAudienceViewer,
+    template,
+    pageId,
+  ]);
 
   // Free all decoded PDF resources when CanvasStage unmounts
   useEffect(() => {
